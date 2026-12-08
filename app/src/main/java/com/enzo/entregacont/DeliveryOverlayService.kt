@@ -9,8 +9,10 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
@@ -18,7 +20,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
+import android.util.DisplayMetrics
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.LinearLayout
@@ -27,8 +31,6 @@ import androidx.core.app.NotificationCompat
 import com.google.mlkit.vision.common.InputImage
 import com.google.mlkit.vision.text.TextRecognition
 import com.google.mlkit.vision.text.latin.TextRecognizerOptions
-import java.util.Locale
-import java.util.regex.Pattern
 
 class DeliveryOverlayService : Service() {
   companion object {
@@ -36,24 +38,26 @@ class DeliveryOverlayService : Service() {
     const val EXTRA_RESULT_DATA = "result_data"
     private const val CHANNEL_ID = "entregacont-monitor"
     private const val NOTIFICATION_ID = 7321
-    private const val REWARD_COOLDOWN_MS = 4500L
+    private const val MIN_FRAME_INTERVAL_MS = 400L
+    private const val FULL_FRAME_EVERY = 5
+    private const val CROP_SCALE = 3
   }
 
   private val mainHandler = Handler(Looper.getMainLooper())
   private val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+  private val tracker = DeliveryTracker()
+
   private var projection: MediaProjection? = null
   private var virtualDisplay: VirtualDisplay? = null
   private var imageReader: ImageReader? = null
   private var overlay: LinearLayout? = null
   private var countText: TextView? = null
   private var moneyText: TextView? = null
+  private var lastText: TextView? = null
   private var processing = false
-  private var carryingBag = false
-  private var pickupVisible = false
-  private var bagCount = 0
-  private var moneyTotal = 0
-  private var lastRewardValue = -1
-  private var lastRewardAt = 0L
+  private var lastFrameAt = 0L
+  private var frameCounter = 0
+  private var pixelBuf: IntArray? = null
 
   override fun onCreate() {
     super.onCreate()
@@ -80,15 +84,26 @@ class DeliveryOverlayService : Service() {
   }
 
   private fun startCapture(resultCode: Int, data: Intent) {
-    val metrics = resources.displayMetrics
+    val windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
+    val metrics = DisplayMetrics()
+    @Suppress("DEPRECATION") windowManager.defaultDisplay.getRealMetrics(metrics)
     val width = metrics.widthPixels
     val height = metrics.heightPixels
     val density = metrics.densityDpi
+
     imageReader = ImageReader.newInstance(width, height, PixelFormat.RGBA_8888, 2)
-    imageReader?.setOnImageAvailableListener({ reader -> analyzeLatestFrame(reader) }, mainHandler)
+    imageReader?.setOnImageAvailableListener({ reader -> onFrame(reader) }, mainHandler)
+
     val manager = getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-    projection = manager.getMediaProjection(resultCode, data)
-    virtualDisplay = projection?.createVirtualDisplay(
+    val p = manager.getMediaProjection(resultCode, data)
+    projection = p
+    p.registerCallback(object : MediaProjection.Callback() {
+      override fun onStop() {
+        mainHandler.post { stopSelf() }
+      }
+    }, mainHandler)
+
+    virtualDisplay = p.createVirtualDisplay(
       "EntregaContScreenCapture",
       width,
       height,
@@ -100,67 +115,134 @@ class DeliveryOverlayService : Service() {
     )
   }
 
-  private fun analyzeLatestFrame(reader: ImageReader) {
-    if (processing) return
-    val image = reader.acquireLatestImage() ?: return
-    processing = true
-    try {
-      val plane = image.planes.firstOrNull()
-      if (plane == null) {
-        image.close()
-        processing = false
-        return
-      }
-      val bitmap = Bitmap.createBitmap(image.width, image.height, Bitmap.Config.ARGB_8888)
-      bitmap.copyPixelsFromBuffer(plane.buffer)
+  private fun onFrame(reader: ImageReader) {
+    val image: Image? = try { reader.acquireLatestImage() } catch (_: Throwable) { null }
+    if (image == null) return
+    val now = SystemClock.elapsedRealtime()
+    if (processing || now - lastFrameAt < MIN_FRAME_INTERVAL_MS) {
       image.close()
-      recognizer.process(InputImage.fromBitmap(bitmap, 0))
-        .addOnSuccessListener { result -> processText(result.text) }
-        .addOnCompleteListener {
-          bitmap.recycle()
-          processing = false
-        }
+      return
+    }
+
+    val bitmap: Bitmap = try {
+      val plane = image.planes[0]
+      val pixelStride = plane.pixelStride
+      val rowPadding = plane.rowStride - pixelStride * image.width
+      val full = Bitmap.createBitmap(image.width + rowPadding / pixelStride, image.height, Bitmap.Config.ARGB_8888)
+      full.copyPixelsFromBuffer(plane.buffer)
+      if (rowPadding == 0) full else {
+        val cropped = Bitmap.createBitmap(full, 0, 0, image.width, image.height)
+        full.recycle()
+        cropped
+      }
     } catch (_: Throwable) {
       image.close()
+      return
+    }
+    image.close()
+
+    processing = true
+    lastFrameAt = now
+    frameCounter += 1
+
+    try {
+      analyze(bitmap, now)
+    } catch (_: Throwable) {
+      bitmap.recycle()
       processing = false
     }
   }
-
-  private fun processText(rawText: String) {
-    val text = rawText.lowercase(Locale.ROOT).replace("á", "a").replace("ã", "a").replace("ç", "c")
-    val storageVisible = text.contains("ponto de armazenamento") || text.contains("ponto de armazen")
-    val pickupNow = text.contains("ponto de coleta") || text.contains("ponto de colet")
-    if (storageVisible && !carryingBag && (pickupVisible || !pickupNow)) {
-      bagCount += 1
-      carryingBag = true
+  private fun analyze(bitmap: Bitmap, now: Long) {
+    val w = bitmap.width
+    val h = bitmap.height
+    var pixels = pixelBuf
+    if (pixels == null || pixels.size != w * h) {
+      pixels = IntArray(w * h)
+      pixelBuf = pixels
     }
-    if (!storageVisible && pickupNow) carryingBag = false
-    pickupVisible = pickupNow
+    bitmap.getPixels(pixels, 0, w, 0, 0, w, h)
+    val detection = ColorDetector.detect(pixels, w, h)
 
-    val reward = parseReward(text)
-    val now = System.currentTimeMillis()
-    if (reward != null && reward != lastRewardValue || reward != null && now - lastRewardAt >= REWARD_COOLDOWN_MS) {
-      moneyTotal += reward
-      lastRewardValue = reward
-      lastRewardAt = now
+    val toRecycle = ArrayList<Bitmap>()
+    val jobs = ArrayList<Pair<Int, Bitmap>>()
+    detection.pill?.let { jobs.add(Pair(0, scaledCrop(bitmap, it, toRecycle))) }
+    for (b in detection.labels) jobs.add(Pair(1, scaledCrop(bitmap, b, toRecycle)))
+    if (frameCounter % FULL_FRAME_EVERY == 0) {
+      val s = if (w <= 1700) 2f else if (w <= 2100) 1.5f else 1f
+      val full = if (s == 1f) bitmap else Bitmap.createScaledBitmap(bitmap, (w * s).toInt(), (h * s).toInt(), true)
+      if (full !== bitmap) toRecycle.add(full)
+      jobs.add(Pair(2, full))
     }
-    updateOverlay()
+
+    val pillTexts = ArrayList<String>()
+    val labelTexts = ArrayList<String>()
+    val frameLines = ArrayList<String>()
+    var pending = jobs.size
+
+    fun finish() {
+      val obs = FrameObservation(detection.pill != null, pillTexts, labelTexts, frameLines)
+      if (tracker.onFrame(obs, now)) updateOverlay()
+      for (b in toRecycle) b.recycle()
+      bitmap.recycle()
+      processing = false
+    }
+
+    if (jobs.isEmpty()) {
+      finish()
+      return
+    }
+
+    for ((kind, img) in jobs) {
+      recognizer.process(InputImage.fromBitmap(img, 0))
+        .addOnSuccessListener { result ->
+          collect(kind, result, pillTexts, labelTexts, frameLines)
+        }
+        .addOnCompleteListener {
+          pending -= 1
+          if (pending == 0) finish()
+        }
+    }
   }
 
-  private fun parseReward(text: String): Int? {
-    val match = Pattern.compile("(?:r\\$\\s*\\+?|\\+\\s*r\\$\\s*)([0-9][0-9. ]*(?:,[0-9]{1,2})?)").matcher(text)
-    if (!match.find()) return null
-    val value = match.group(1).replace(".", "").replace(" ", "").replace(",", ".").toDoubleOrNull() ?: return null
-    return value.toInt().takeIf { it > 0 }
+  private fun collect(
+    kind: Int,
+    result: com.google.mlkit.vision.text.Text,
+    pillTexts: MutableList<String>,
+    labelTexts: MutableList<String>,
+    frameLines: MutableList<String>,
+  ) {
+    if (kind == 1) {
+      labelTexts.add(result.text.replace('\n', ' '))
+      return
+    }
+    val target = if (kind == 0) pillTexts else frameLines
+    for (block in result.textBlocks) {
+      for (line in block.lines) target.add(line.text)
+    }
   }
+
+  private fun scaledCrop(src: Bitmap, b: Box, keep: MutableList<Bitmap>): Bitmap {
+    val x = b.x0.coerceIn(0, src.width - 1)
+    val y = b.y0.coerceIn(0, src.height - 1)
+    val cw = (b.x1 - x).coerceIn(1, src.width - x)
+    val ch = (b.y1 - y).coerceIn(1, src.height - y)
+    val crop = Bitmap.createBitmap(src, x, y, cw, ch)
+    val scaled = Bitmap.createScaledBitmap(crop, cw * CROP_SCALE, ch * CROP_SCALE, true)
+    if (scaled !== crop) crop.recycle()
+    keep.add(scaled)
+    return scaled
+  }
+
+  private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
   private fun showOverlay() {
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M && !Settings.canDrawOverlays(this)) return
     val manager = getSystemService(WINDOW_SERVICE) as WindowManager
     val root = LinearLayout(this).apply {
       orientation = LinearLayout.VERTICAL
-      setPadding(14, 10, 14, 10)
+      setPadding(dp(8), dp(5), dp(8), dp(5))
       setBackgroundColor(0xEE0B0F0C.toInt())
+      minimumWidth = dp(118)
     }
     val header = TextView(this).apply {
       text = "● MONITORANDO"
@@ -174,31 +256,39 @@ class DeliveryOverlayService : Service() {
     }
     moneyText = TextView(this).apply {
       text = "R$ 0"
-      textSize = 11f
+      textSize = 15f
+      typeface = Typeface.DEFAULT_BOLD
       setTextColor(0xFFA3E635.toInt())
+    }
+    lastText = TextView(this).apply {
+      text = ""
+      textSize = 9f
+      setTextColor(0xFF9CA89A.toInt())
     }
     root.addView(header)
     root.addView(countText)
     root.addView(moneyText)
+    root.addView(lastText)
     overlay = root
     val params = WindowManager.LayoutParams(
-      235,
-      105,
+      WindowManager.LayoutParams.WRAP_CONTENT,
+      WindowManager.LayoutParams.WRAP_CONTENT,
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY else WindowManager.LayoutParams.TYPE_PHONE,
-      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
       PixelFormat.TRANSLUCENT,
     ).apply {
       gravity = Gravity.TOP or Gravity.START
-      x = 20
-      y = 150
+      x = dp(8)
+      y = dp(60)
     }
     try { manager.addView(root, params) } catch (_: Throwable) { overlay = null }
   }
 
   private fun updateOverlay() {
     mainHandler.post {
-      countText?.text = "SACOS  $bagCount"
-      moneyText?.text = "R$ $moneyTotal"
+      countText?.text = "SACOS  ${tracker.bagCount}"
+      moneyText?.text = tracker.moneyText()
+      lastText?.text = tracker.lastRewardText()
     }
   }
 
@@ -219,7 +309,7 @@ class DeliveryOverlayService : Service() {
   }
 
   override fun onDestroy() {
-    try { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(overlay) } catch (_: Throwable) {}
+    try { overlay?.let { (getSystemService(WINDOW_SERVICE) as WindowManager).removeView(it) } } catch (_: Throwable) {}
     virtualDisplay?.release()
     projection?.stop()
     imageReader?.close()
@@ -229,3 +319,4 @@ class DeliveryOverlayService : Service() {
 
   override fun onBind(intent: Intent?): IBinder? = null
 }
+
