@@ -1,231 +1,266 @@
-package com.enzo.entregacont
-
-import java.util.Locale
-import java.util.regex.Pattern
-
-class Box(val x0: Int, val y0: Int, val x1: Int, val y1: Int, val px: Int) {
-  val width get() = x1 - x0
-  val height get() = y1 - y0
-}
-
-class Detection(val pill: Box?, val labels: List<Box>)
-
-object ColorDetector {
-  private const val CELL = 6
-
-  fun detect(pixels: IntArray, w: Int, h: Int): Detection {
-    val gw = w / CELL
-    val gh = h / CELL
-    val gold = IntArray(gw * gh)
-    val green = IntArray(gw * gh)
-    val maxY = gh * CELL
-    val maxX = gw * CELL
-
-    for (y in 0 until maxY) {
-      val rowCell = (y / CELL) * gw
-      val rowBase = y * w
-      for (x in 0 until maxX) {
-        val p = pixels[rowBase + x]
-        val r = (p shr 16) and 255
-        val g = (p shr 8) and 255
-        val b = p and 255
-        val mx = maxOf(r, maxOf(g, b))
-        val mn = minOf(r, minOf(g, b))
-        val d = mx - mn
-        if (d == 0 || mx == 0) continue
-        val v = mx / 255f
-        val s = d.toFloat() / mx
-        if (s < 0.30f) continue
-        var hue = when (mx) {
-          r -> ((g - b).toFloat() / d) % 6f
-          g -> (b - r).toFloat() / d + 2f
-          else -> (r - g).toFloat() / d + 4f
-        }
-        if (hue < 0f) hue += 6f
-        hue *= 60f
-        val cell = rowCell + x / CELL
-        if (hue >= 28f && hue <= 75f && s >= 0.30f && v >= 0.55f) gold[cell]++
-        else if (hue >= 85f && hue <= 140f && s >= 0.35f && v >= 0.35f) green[cell]++
-      }
-    }
-
-    val pill = findPill(green, gw, gh, w, h)
-    val labels = findLabels(gold, green, gw, gh, w, h)
-    return Detection(pill, labels)
-  }
-
-  private fun components(
-    cnt: IntArray, gw: Int, gh: Int, minPx: Int, dx: Int, dy: Int,
-    zx0: Int = 0, zx1: Int = gw, zy0: Int = 0, zy1: Int = gh,
-  ): List<Box> {
-    val n = gw * gh
-    val active = BooleanArray(n)
-    for (cy in zy0 until minOf(zy1, gh)) for (cx in zx0 until minOf(zx1, gw)) {
-      if (cnt[cy * gw + cx] >= minPx) active[cy * gw + cx] = true
-    }
-    val parent = IntArray(n) { it }
-    fun find(a: Int): Int {
-      var x = a
-      while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x] }
-      return x
-    }
-    for (cy in 0 until gh) for (cx in 0 until gw) {
-      val i = cy * gw + cx
-      if (!active[i]) continue
-      for (yy in maxOf(0, cy - dy)..minOf(gh - 1, cy + dy)) {
-        for (xx in maxOf(0, cx - dx)..minOf(gw - 1, cx + dx)) {
-          val j = yy * gw + xx
-          if (j != i && active[j]) {
-            val ra = find(i); val rb = find(j)
-            if (ra != rb) parent[ra] = rb
-          }
-        }
-      }
-    }
-    val minX = HashMap<Int, Int>(); val minY = HashMap<Int, Int>()
-    val maxX = HashMap<Int, Int>(); val maxY = HashMap<Int, Int>()
-    val sum = HashMap<Int, Int>()
-    for (cy in 0 until gh) for (cx in 0 until gw) {
-      val i = cy * gw + cx
-      if (!active[i]) continue
-      val r = find(i)
-      minX[r] = minOf(minX[r] ?: cx, cx); minY[r] = minOf(minY[r] ?: cy, cy)
-      maxX[r] = maxOf(maxX[r] ?: cx, cx); maxY[r] = maxOf(maxY[r] ?: cy, cy)
-      sum[r] = (sum[r] ?: 0) + cnt[i]
-    }
-    val out = ArrayList<Box>()
-    for (r in sum.keys) {
-      out.add(Box(minX[r]!! * CELL, minY[r]!! * CELL, (maxX[r]!! + 1) * CELL, (maxY[r]!! + 1) * CELL, sum[r]!!))
-    }
-    return out
-  }
-
-  private fun pct(v: Int, p: Int) = v * p / 100
-
-  private fun findPill(green: IntArray, gw: Int, gh: Int, w: Int, h: Int): Box? {
-    val comps = components(green, gw, gh, 6, 2, 2, pct(w, 25) / CELL, pct(w, 75) / CELL, pct(h, 65) / CELL, gh)
-    var best: Box? = null
-    for (b in comps) {
-      if (b.width >= 90 && b.height >= 36 && b.px >= 1500 && (best == null || b.px > best.px)) best = b
-    }
-    val b = best ?: return null
-    val padR = b.width * 35 / 100
-    return Box(maxOf(0, b.x0 - 8), maxOf(0, b.y0 - 6), minOf(w, b.x1 + padR), minOf(h, b.y1 + 6), b.px)
-  }
-
-  private fun findLabels(gold: IntArray, green: IntArray, gw: Int, gh: Int, w: Int, h: Int): List<Box> {
-    val blobs = ArrayList<Box>(components(gold, gw, gh, 2, 3, 3))
-    for (b in components(green, gw, gh, 2, 3, 3)) {
-      val cxp = (b.x0 + b.x1) * 50 / w
-      val cyp = (b.y0 + b.y1) * 50 / h
-      if (cxp in 25..75 && cyp > 65) continue
-      blobs.add(b)
-    }
-    val res = ArrayList<Box>()
-    for (b in blobs) {
-      if (b.width !in 60..260 || b.height !in 9..60 || b.px < 40) continue
-      val cxp = (b.x0 + b.x1) * 50 / w
-      val cyp = (b.y0 + b.y1) * 50 / h
-      if (cxp in 24..80 && cyp < 30) continue
-      if (cxp < 26 && cyp < 30) continue
-      if (cxp < 30 && cyp > 62) continue
-      if (cxp > 88 && cyp > 55) continue
-      res.add(Box(maxOf(0, b.x0 - 12), maxOf(0, b.y0 - 10), minOf(w, b.x1 + 12), minOf(h, b.y1 + 10), b.px))
-    }
-    res.sortByDescending { it.px }
-    return if (res.size > 5) res.subList(0, 5) else res
-  }
-}
-
-class FrameObservation(
-  val pillVisible: Boolean,
-  val pillTexts: List<String>,
-  val labelTexts: List<String>,
-  val frameLines: List<String>,
+data class DeliveryAuditEvent(
+  val timestampMillis: Long,
+  val type: String,
+  val amountCents: Long,
+  val totalCents: Long,
+  val bagCount: Int,
 )
 
-class DeliveryTracker {
-  var bagCount = 0
+fun interface DeliveryAuditSink {
+  fun append(event: DeliveryAuditEvent)
+}
+
+class DeliveryTracker(private val auditSink: DeliveryAuditSink? = null) {
+  var bagCount: Int = 0
     private set
-  private var totalMoney = 0.0
-  private var lastReward = 0.0
-  private var carryingBag = false
-  private var pickupSeen = false
-  private var pillCooldownUntil = 0L
+
+  private var totalCents = 0L
+  private var lastRewardCents = 0L
+  private var candidatePoint: Point? = null
+  private var candidateFrames = 0
+  private var confirmedPoint: Point? = null
+  private var pointAbsentFrames = 0
+
+  private var rewardLatched = false
+  private var latchedRewardCents: Long? = null
+  private var rewardAbsentFrames = 0
+  private var rewardAbsentSince: Long? = null
+  private var pendingRewardCents: Long? = null
+  private var pendingRewardFrames = 0
+  private var lastRewardAcceptedAt = Long.MIN_VALUE
+  private var rejectionLoggedForPill = false
+
+  private enum class Point { PICKUP, STORAGE }
 
   fun onFrame(obs: FrameObservation, now: Long): Boolean {
     var changed = false
-
-    val allLabels = (obs.labelTexts + obs.frameLines)
-      .joinToString(" ")
+    val labels = obs.labelTexts.joinToString(" ")
       .lowercase(Locale.ROOT)
-      .replace("á", "a")
-      .replace("ã", "a")
-      .replace("é", "e")
-      .replace("ê", "e")
-      .replace("ç", "c")
+      .normalizePortuguese()
 
-    val storageVisible = allLabels.contains("armazem") || allLabels.contains("armazen")
-    val pickupVisible = allLabels.contains("coleta") || allLabels.contains("colet")
+    val pickupVisible = labels.contains("ponto de coleta") ||
+      labels.contains("coleta") || labels.contains("coletar")
+    val storageVisible = labels.contains("ponto de armazem") ||
+      labels.contains("armazem") || labels.contains("armazen")
 
-    if (storageVisible && !carryingBag && (pickupSeen || !pickupVisible)) {
-      bagCount += 1
-      carryingBag = true
-      changed = true
+    val point = when {
+      pickupVisible && !storageVisible -> Point.PICKUP
+      storageVisible && !pickupVisible -> Point.STORAGE
+      else -> null
     }
-    if (!storageVisible && pickupVisible) {
-      carryingBag = false
-    }
-    if (pickupVisible) {
-      pickupSeen = true
-    }
+    changed = updateBagState(point) || changed
 
-    if (obs.pillVisible && now >= pillCooldownUntil) {
-      val reward = parsePillReward(obs.pillTexts + obs.frameLines)
-      if (reward != null && reward > 0.0) {
-        totalMoney += reward
-        lastReward = reward
-        pillCooldownUntil = now + 5500L
-        carryingBag = false
-        changed = true
+    if (obs.pillVisible) {
+      rewardAbsentFrames = 0
+      rewardAbsentSince = null
+
+      val readings = obs.pillTexts.mapNotNull { parseRewardCents(it) }.distinct()
+      val reward = readings.singleOrNull()?.takeIf { it > 0L }
+      val isNewValue = reward != null && reward != latchedRewardCents
+      val mayConfirm = !rewardLatched || isNewValue
+
+      if (!mayConfirm) {
+        pendingRewardCents = null
+        pendingRewardFrames = 0
+      } else if (reward == null) {
+        pendingRewardCents = null
+        pendingRewardFrames = 0
+        if (!rejectionLoggedForPill) {
+          audit("REWARD_OCR_UNCERTAIN", 0L)
+          rejectionLoggedForPill = true
+        }
+      } else if (reward == pendingRewardCents) {
+        pendingRewardFrames++
+
+        val cooldownPassed = lastRewardAcceptedAt == Long.MIN_VALUE ||
+          (now >= lastRewardAcceptedAt &&
+            now - lastRewardAcceptedAt >= REWARD_DUPLICATE_GUARD_MS)
+
+        if (pendingRewardFrames >= REWARD_CONFIRMATION_FRAMES && cooldownPassed) {
+          totalCents = safeAdd(totalCents, reward)
+          lastRewardCents = reward
+          lastRewardAcceptedAt = now
+          rewardLatched = true
+          latchedRewardCents = reward
+          pendingRewardCents = null
+          pendingRewardFrames = 0
+          rejectionLoggedForPill = false
+          audit("REWARD_CONFIRMED", reward)
+          changed = true
+        }
+      } else {
+        pendingRewardCents = reward
+        pendingRewardFrames = 1
       }
+    } else if (rewardLatched) {
+      rewardAbsentFrames++
+      if (rewardAbsentSince == null) rewardAbsentSince = now
+
+      val absentSince = rewardAbsentSince
+      if (rewardAbsentFrames >= 3 && absentSince != null &&
+        now >= absentSince &&
+        now - absentSince >= REWARD_REARM_ABSENCE_MS
+      ) {
+        rewardLatched = false
+        latchedRewardCents = null
+        rewardAbsentFrames = 0
+        rewardAbsentSince = null
+      }
+    } else {
+      pendingRewardCents = null
+      pendingRewardFrames = 0
+      rejectionLoggedForPill = false
     }
 
     return changed
   }
 
-  private fun parsePillReward(lines: List<String>): Double? {
-    for (line in lines) {
-      val clean = line.replace(",", ".").trim()
-      val eqMatch = Pattern.compile("=\\s*([0-9]+(?:\\.[0-9]+)?)").matcher(clean)
-      if (eqMatch.find()) {
-        val v = eqMatch.group(1)?.toDoubleOrNull()
-        if (v != null && v > 0.0) return v
+  private fun updateBagState(point: Point?): Boolean {
+    if (point == null) {
+      pointAbsentFrames = minOf(pointAbsentFrames + 1, POINT_REARM_ABSENCE_FRAMES)
+      if (pointAbsentFrames >= POINT_REARM_ABSENCE_FRAMES) {
+        candidatePoint = null
+        candidateFrames = 0
+        confirmedPoint = null
       }
-      val rsMatch = Pattern.compile("(?:r\\$\\s*\\+?|\\+\\s*r\\$\\s*)([0-9]+(?:\\.[0-9]+)?)").matcher(clean.lowercase(Locale.ROOT))
-      if (rsMatch.find()) {
-        val v = rsMatch.group(1)?.toDoubleOrNull()
-        if (v != null && v > 0.0) return v
+      return false
+    }
+
+    pointAbsentFrames = 0
+
+    if (point == confirmedPoint) {
+      candidatePoint = null
+      candidateFrames = 0
+      return false
+    }
+
+    if (point == candidatePoint) {
+      candidateFrames++
+    } else {
+      candidatePoint = point
+      candidateFrames = 1
+    }
+
+    if (candidateFrames < 2) return false
+
+    confirmedPoint = point
+    candidatePoint = null
+    candidateFrames = 0
+
+    return when (point) {
+      Point.PICKUP -> {
+        if (bagCount == 0) {
+          bagCount = 1
+          audit("BAG_PICKUP_CONFIRMED", 0L)
+          true
+        } else {
+          false
+        }
+      }
+
+      Point.STORAGE -> {
+        if (bagCount > 0) {
+          bagCount = 0
+          audit("BAG_STORAGE_CONFIRMED", 0L)
+          true
+        } else {
+          false
+        }
       }
     }
-    return null
   }
 
-  fun moneyText(): String {
-    return if (totalMoney % 1.0 == 0.0) {
-      "R$ ${totalMoney.toInt()}"
-    } else {
-      String.format(Locale.US, "R$ %.2f", totalMoney).replace(".", ",")
+  internal fun parseRewardCents(raw: String): Long? {
+    val text = raw
+      .replace('\u00A0', ' ')
+      .replace('＝', '=')
+      .replace(Regex("\\s+"), " ")
+      .trim()
+
+    if (!text.contains("vip", ignoreCase = true)) return null
+    if (text.count { it == '=' } != 1) return null
+
+    val match = Pattern.compile("=\\s*([0-9][0-9.,]*)\\s*$").matcher(text)
+    if (!match.find()) return null
+
+    val token = match.group(1) ?: return null
+    return parseBrazilianAmount(token)
+  }
+
+  private fun parseBrazilianAmount(input: String): Long? {
+    val value = input.trim()
+    if (value.isEmpty() || !value.any { it.isDigit() }) return null
+
+    val brInteger = Regex("\\d{1,3}(?:\\.\\d{3})+")
+    val brDecimal = Regex("\\d+,\\d{1,2}")
+    val dotDecimal = Regex("\\d+\\.\\d{1,2}")
+    val brGroupedDecimal = Regex("\\d{1,3}(?:\\.\\d{3})+,\\d{1,2}")
+    val usGroupedDecimal = Regex("\\d{1,3}(?:,\\d{3})+\\.\\d{1,2}")
+
+    val normalized = when {
+      value.matches(Regex("\\d+")) -> value
+      value.matches(brInteger) -> value.replace(".", "")
+      value.matches(brDecimal) -> value.replace(',', '.')
+      value.matches(dotDecimal) -> value
+      value.matches(brGroupedDecimal) ->
+        value.replace(".", "").replace(',', '.')
+      value.matches(usGroupedDecimal) -> value.replace(",", "")
+      else -> return null
+    }
+
+    return try {
+      BigDecimal(normalized)
+        .setScale(2, RoundingMode.UNNECESSARY)
+        .movePointRight(2)
+        .longValueExact()
+    } catch (_: ArithmeticException) {
+      null
+    } catch (_: NumberFormatException) {
+      null
     }
   }
 
-  fun lastRewardText(): String {
-    if (lastReward <= 0.0) return ""
-    val formatted = if (lastReward % 1.0 == 0.0) {
-      "${lastReward.toInt()}"
-    } else {
-      String.format(Locale.US, "%.2f", lastReward).replace(".", ",")
+  private fun safeAdd(current: Long, addition: Long): Long =
+    if (Long.MAX_VALUE - current < addition) Long.MAX_VALUE
+    else current + addition
+
+  private fun audit(type: String, amountCents: Long) {
+    try {
+      auditSink?.append(
+        DeliveryAuditEvent(
+          timestampMillis = System.currentTimeMillis(),
+          type = type,
+          amountCents = amountCents,
+          totalCents = totalCents,
+          bagCount = bagCount,
+        ),
+      )
+    } catch (_: Exception) {
+      // O histórico é auxiliar; não deve interromper a contagem.
     }
-    return "Último: +R$ $formatted"
+  }
+
+  fun moneyText(): String = "R$ ${formatCents(totalCents)}"
+
+  fun lastRewardText(): String =
+    if (lastRewardCents <= 0L) "" else "Último: +R$ ${formatCents(lastRewardCents)}"
+
+  private fun formatCents(cents: Long): String {
+    val reais = cents / 100
+    val centavos = (cents % 100).toString().padStart(2, '0')
+    return if (cents % 100 == 0L) reais.toString() else "$reais,$centavos"
+  }
+
+  private fun String.normalizePortuguese(): String = this
+    .replace("á", "a").replace("à", "a").replace("ã", "a").replace("â", "a")
+    .replace("é", "e").replace("ê", "e")
+    .replace("í", "i").replace("ó", "o").replace("ô", "o").replace("õ", "o")
+    .replace("ú", "u").replace("ç", "c")
+
+  private companion object {
+    const val REWARD_CONFIRMATION_FRAMES = 3
+    const val REWARD_DUPLICATE_GUARD_MS = 2_500L
+    const val REWARD_REARM_ABSENCE_MS = 1_500L
+    const val POINT_REARM_ABSENCE_FRAMES = 3
   }
 }
